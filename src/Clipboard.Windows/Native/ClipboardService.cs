@@ -15,6 +15,11 @@ using Board = System.Windows.Clipboard;
 
 namespace Clipboard.Windows.Native;
 
+internal sealed class ClipboardWriteException(string reason, string message) : InvalidOperationException(message)
+{
+    internal string Reason { get; } = reason;
+}
+
 internal sealed class ClipboardService : IDisposable
 {
     private const string OwnFormat = "Clipboard.Windows.WriteToken";
@@ -22,7 +27,7 @@ internal sealed class ClipboardService : IDisposable
     private readonly Thread thread;
     private readonly Func<AppSettings> settings;
     private readonly Action<ClipboardItem> captured;
-    private readonly Action<string> report;
+    private readonly Action<string, Exception> problem;
     private HwndSource? source;
     private readonly SemaphoreSlim writes = new(1, 1);
     private bool reading;
@@ -33,9 +38,9 @@ internal sealed class ClipboardService : IDisposable
     private uint observed;
     public bool IsPaused => manualPause || pauseUntil > DateTimeOffset.UtcNow;
 
-    internal ClipboardService(Func<AppSettings> settings, Action<ClipboardItem> captured, Action<string> report)
+    internal ClipboardService(Func<AppSettings> settings, Action<ClipboardItem> captured, Action<string, Exception> problem)
     {
-        this.settings = settings; this.captured = captured; this.report = report;
+        this.settings = settings; this.captured = captured; this.problem = problem;
         thread = new Thread(Run) { IsBackground = true, Name = "Clipboard STA" };
         thread.SetApartmentState(ApartmentState.STA); thread.Start();
     }
@@ -50,7 +55,7 @@ internal sealed class ClipboardService : IDisposable
             observed = NativeMethods.GetClipboardSequenceNumber();
             ready.SetResult(Dispatcher.CurrentDispatcher); Dispatcher.Run();
         }
-        catch (Exception error) { ready.TrySetException(error); report(error.Message); }
+        catch (Exception error) { ready.TrySetException(error); problem("Clipboard listener failed", error); }
         finally
         {
             if (source is not null)
@@ -100,16 +105,16 @@ internal sealed class ClipboardService : IDisposable
                 }
                 catch (Exception error) when (error is COMException or ExternalException)
                 {
-                    if (attempt == 4) { observed = sequence; report("Clipboard was busy. The next copy will be captured."); }
+                    if (attempt == 4) { observed = sequence; problem("Clipboard was busy. The next copy will be captured.", error); }
                     else await Task.Delay(25 * (attempt + 1));
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or NotSupportedException or OutOfMemoryException)
                 {
-                    observed = sequence; report($"Skipped clipboard item: {error.Message}"); return;
+                    observed = sequence; problem("Skipped clipboard item", error); return;
                 }
             }
         }
-        catch (Exception error) { report($"Clipboard capture stopped for this item: {error.Message}"); }
+        catch (Exception error) { problem("Clipboard capture stopped for this item", error); }
         finally { reading = false; }
     }
 
@@ -139,18 +144,40 @@ internal sealed class ClipboardService : IDisposable
             if (rtf is not null && System.Text.Encoding.UTF8.GetByteCount(rtf) > Limits.TextBytes) rtf = null;
             item = ClipboardItem.FromText(text) with { Rtf = rtf, Source = owner };
         }
-        else if (data.GetDataPresent("PNG", false) && data.GetData("PNG", false) is MemoryStream png)
-        {
-            if (png.Length > Limits.ImageBytes) throw new InvalidDataException("Image exceeds 20 MB.");
-            item = ImageItem(png, owner);
-        }
-        else if (data.GetDataPresent(DataFormats.Bitmap) && data.GetData(DataFormats.Bitmap) is BitmapSource bitmap)
-        {
-            if ((long)bitmap.PixelWidth * bitmap.PixelHeight > Limits.ImagePixels) throw new InvalidDataException("Image exceeds 64 million pixels.");
-            using var stream = new MemoryStream(); var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); encoder.Save(stream);
-            item = new() { Kind = ItemKind.Image, Image = stream.ToArray(), Width = bitmap.PixelWidth, Height = bitmap.PixelHeight, Source = owner };
-        }
+        else item = ReadImage(data, owner, problem);
         item?.Validate(); return item;
+    }
+
+    internal static ClipboardItem? ReadImage(IDataObject data, string owner, Action<string, Exception> recovered)
+    {
+        Exception? pngError = null;
+        try
+        {
+            if (data.GetDataPresent("PNG", false) && data.GetData("PNG", false) is MemoryStream png)
+            {
+                if (png.Length > Limits.ImageBytes) throw new InvalidDataException("Image exceeds 20 MB.");
+                var item = ImageItem(png, owner); item.Validate(); return item;
+            }
+        }
+        catch (Exception error) when (error is NotSupportedException or ArgumentException or IOException or InvalidDataException or FileFormatException)
+        { pngError = error; }
+        try
+        {
+            if (data.GetDataPresent(DataFormats.Bitmap) && data.GetData(DataFormats.Bitmap) is BitmapSource bitmap)
+            {
+                if ((long)bitmap.PixelWidth * bitmap.PixelHeight > Limits.ImagePixels) throw new InvalidDataException("Image exceeds 64 million pixels.");
+                using var stream = new MemoryStream();
+                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); encoder.Save(stream);
+                var item = new ClipboardItem { Kind = ItemKind.Image, Image = stream.ToArray(), Width = bitmap.PixelWidth, Height = bitmap.PixelHeight, Source = owner };
+                item.Validate();
+                if (pngError is not null) recovered("PNG decoding failed; image recovered using bitmap format", pngError);
+                return item;
+            }
+        }
+        catch (Exception error) when (pngError is not null)
+        { throw new AggregateException("Neither PNG nor bitmap clipboard image could be read.", pngError, error); }
+        if (pngError is not null) throw new InvalidDataException("The clipboard image could not be decoded and no usable bitmap was available.", pngError);
+        return null;
     }
 
     private static ClipboardItem ImageItem(MemoryStream stream, string owner)
@@ -204,19 +231,65 @@ internal sealed class ClipboardService : IDisposable
             var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad; bitmap.StreamSource = stream; bitmap.EndInit(); bitmap.Freeze();
             data.SetImage(bitmap); data.SetData("PNG", new MemoryStream(item.Image!, writable: false), false);
         }
+        cancellation.ThrowIfCancellationRequested();
+        try { Board.SetDataObject(data, copy: true); }
+        catch (ExternalException error)
+        {
+            throw new ClipboardWriteException($"write HRESULT=0x{error.HResult:X8}", "Windows could not write to the clipboard. Try Copy again.");
+        }
+        return await VerifyWrite(token, cancellation);
+    }
+
+    internal static async Task<uint> VerifyWrite(byte[] token, CancellationToken cancellation = default)
+    {
+        if (token.Length != 16) throw new ArgumentException("The clipboard write marker must be 16 bytes.", nameof(token));
+        uint format = (uint)DataFormats.GetDataFormat(OwnFormat).Id;
         for (int attempt = 0; ; attempt++)
         {
             cancellation.ThrowIfCancellationRequested();
-            try { Board.SetDataObject(data, copy: true); break; }
-            catch (ExternalException) when (attempt < 4) { await Task.Delay(30 * (attempt + 1), cancellation); }
+            if (NativeMethods.OpenClipboard(0)) break;
+            int error = Marshal.GetLastWin32Error();
+            if (error != 5 || attempt == 4)
+                throw new ClipboardWriteException($"verify: OpenClipboard Win32={error}", "Windows could not open the clipboard to verify the copy. Try Copy again.");
+            // Retry acquiring the read lock only. Rewriting could erase a newer copy.
+            await Task.Delay(15 * (attempt + 1), cancellation);
         }
-        cancellation.ThrowIfCancellationRequested();
-        uint sequence = NativeMethods.GetClipboardSequenceNumber();
-        // Verification failure must never retry a successful write over another app's later copy.
-        var current = Board.GetDataObject();
-        if (current?.GetData(OwnFormat, false) is not MemoryStream marker || !marker.ToArray().SequenceEqual(token) || NativeMethods.GetClipboardSequenceNumber() != sequence)
-            throw new InvalidOperationException("Another app changed the clipboard before the copy completed.");
-        return sequence;
+
+        try
+        {
+            // Read the raw marker and sequence in one snapshot with other writers excluded.
+            nint marker = NativeMethods.GetClipboardData(format);
+            if (marker == 0) throw Unverified($"marker unavailable, Win32={Marshal.GetLastWin32Error()}");
+            if (ReadMarkerProblem(marker, token) is { } reason) throw Unverified(reason);
+
+            uint generation = NativeMethods.GetClipboardSequenceNumber();
+            if (generation == 0) throw Unverified("sequence unavailable");
+            return generation;
+        }
+        finally { NativeMethods.CloseClipboard(); }
+    }
+
+    internal static string? ReadMarkerProblem(nint marker, ReadOnlySpan<byte> token)
+    {
+        if (NativeMethods.GlobalSize(marker) < (nuint)token.Length) return "marker too short";
+        nint bytes = NativeMethods.GlobalLock(marker);
+        if (bytes == 0) return $"GlobalLock Win32={Marshal.GetLastWin32Error()}";
+        try
+        {
+            var actual = new byte[token.Length];
+            Marshal.Copy(bytes, actual, 0, actual.Length);
+            return actual.AsSpan().SequenceEqual(token) ? null : "marker mismatch";
+        }
+        finally { NativeMethods.GlobalUnlock(marker); }
+    }
+
+    private static ClipboardWriteException Unverified(string reason)
+    {
+        nint owner = NativeMethods.GetClipboardOwner();
+        uint ownerProcess = 0;
+        if (owner != 0) NativeMethods.GetWindowThreadProcessId(owner, out ownerProcess);
+        return new($"verify: {reason}; owner PID={ownerProcess}; sequence={NativeMethods.GetClipboardSequenceNumber()}",
+            "Clipboard could not verify the copy. Try Copy again.");
     }
 
     public void Dispose()

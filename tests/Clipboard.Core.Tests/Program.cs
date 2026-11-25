@@ -13,6 +13,30 @@ try
     var defaults = settingsStore.Load();
     Check(defaults.Shortcut.ToString() == "Ctrl+Alt+V" && !defaults.ActiveDisplay && !defaults.OnboardingComplete && defaults.RetentionDays is null && defaults.MaximumCount is null, "Private, mouse-positioned defaults keep unlimited history");
     Check(!File.Exists(settingsPath), "Default load never writes preferences");
+    Check(defaults.DefaultDateFilter == 0 && !defaults.AutoDeleteEnabled && defaults.AutoDeleteDays == 30,
+        "Today is the opening default and automatic deletion is opt-in");
+    Check(!defaults.UseWindowsV && !defaults.PinnedShortcutEnabled && defaults.PinnedShortcut == Shortcut.DefaultPinned,
+        "New shortcut options are opt-in");
+    File.WriteAllText(settingsPath, "{\"Shortcut\":{\"Modifiers\":3,\"Key\":65}}");
+    var legacy = settingsStore.Load();
+    Check(legacy.DefaultDateFilter == 0 && !legacy.AutoDeleteEnabled, "Older preferences use Today without enabling automatic deletion");
+    foreach (int days in new[] { 1, 7, 30, 60 })
+    {
+        var automatic = defaults with { DefaultDateFilter = 3, AutoDeleteEnabled = true, AutoDeleteDays = days };
+        settingsStore.Save(automatic);
+        Check(settingsStore.Load().AutoDeleteDays == days && settingsStore.Load().AutoDeleteEnabled && settingsStore.Load().DefaultDateFilter == 3,
+            $"{days}-day automatic deletion and default date survive settings round trip");
+    }
+    foreach (var invalid in new[] { defaults with { DefaultDateFilter = -1 }, defaults with { DefaultDateFilter = 4 }, defaults with { AutoDeleteDays = 0 }, defaults with { AutoDeleteDays = 90 } })
+        Throws<InvalidDataException>(() => settingsStore.Save(invalid));
+    Check(legacy.Shortcut.Key == 65 && !legacy.UseWindowsV && !legacy.PinnedShortcutEnabled,
+        "Older preferences retain their custom shortcut without enabling new shortcuts");
+    var newOptions = defaults with { UseWindowsV = true, PinnedShortcutEnabled = true, PinnedShortcut = defaults.Shortcut };
+    settingsStore.Save(newOptions);
+    Check(settingsStore.Load() == newOptions || JsonSerializer.Serialize(settingsStore.Load()) == JsonSerializer.Serialize(newOptions),
+        "Windows+V and pinned shortcut options survive restart");
+    Throws<InvalidDataException>(() => settingsStore.Save(newOptions with { UseWindowsV = false }));
+    Throws<InvalidDataException>(() => settingsStore.Save(defaults with { PinnedShortcut = null! }));
     var custom = defaults with { Shortcut = new(ShortcutModifiers.Control | ShortcutModifiers.Shift, 0x70), ExcludedApps = ["KeePass.exe"], Appearance = "Dark" };
     settingsStore.Save(custom);
     Check(JsonSerializer.Serialize(settingsStore.Load()) == JsonSerializer.Serialize(custom), "All custom settings survive restart");
@@ -82,6 +106,15 @@ try
                     throw new Exception("Popup escaped working area");
             }
     Check(true, "Mouse placement fits negative origins, corners, taskbars and 100–300% DPI");
+    foreach (double scale in new[] { 1.0, 1.5, 2.0, 3.0 })
+    {
+        var placed = PopupGeometry.Place(new(-2000, -2000, 8000, 8000), 1000, 1000, scale, 440, 520, 172);
+        Check(placed.Left + placed.Width / 2 == 1000 && placed.Top + (int)Math.Round(172 * scale) == 1000,
+            "Popup centers the first row under the pointer at each DPI");
+    }
+    Throws<ArgumentOutOfRangeException>(() => PopupGeometry.Place(new(0, 0, 1920, 1040), 500, 500, 1, 440, 520, double.NaN));
+    Check(PopupGeometry.Place(new(0, 0, 2560, 1440), 1000, 500, 1, 840, 520, 164, 220).Left == 780,
+        "Preview mode keeps the pointer over the history pane rather than preview actions");
     foreach (var work in new[] { new PixelRect(-1920, 0, 1920, 1040), new PixelRect(0, -1440, 2560, 1400), new PixelRect(0, 0, 800, 560) })
         foreach (double scale in new[] { 1.0, 1.5, 2.0, 3.0 })
         {
@@ -118,7 +151,7 @@ try
     Check(new WindowLayouts(layoutsPath).Get("EDGE", true) == new PopupSize(700, 480), "An intentional resize replaces the preferred size after an automatic constraint");
     await layouts.Remember("DISPLAY1", false, new(double.NaN, 700));
     Check(layouts.Get("DISPLAY1", false).Width == 620, "Invalid layout cannot replace valid dimensions");
-    File.WriteAllText(layoutsPath, "{broken"); Check(new WindowLayouts(layoutsPath).Get("missing", false) == new PopupSize(440, 520), "Malformed layout safely falls back to compact size");
+    File.WriteAllText(layoutsPath, "{broken"); Check(new WindowLayouts(layoutsPath).Get("missing", false) == new PopupSize(380, 420), "Malformed layout safely falls back to compact size");
 
     await ThrowsAsync<InvalidDataException>(() => BackupService.Export(store, store.Path, ""));
     string backup = Path.Combine(directory, "encrypted.clipboard"); await BackupService.Export(store, backup, "correct horse battery");
@@ -181,7 +214,7 @@ try
     await store.Clear(false); Check((await store.Query(new())).Single().Id == first.Id, "Clear unpinned preserves pins");
     await store.Clear(true); Check((await store.Query(new())).Count == 0, "Explicit clear all");
 
-    foreach (int days in new[] { 7, 30 })
+    foreach (int days in new[] { 1, 7, 30, 60 })
     {
         using var ageStore = new HistoryStore(Path.Combine(directory, $"age-{days}.db"));
         var ageCutoff = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds());
@@ -211,6 +244,23 @@ try
         var latest = ClipboardItem.FromText("same time latest") with { Created = tied };
         foreach (var value in new[] { older, firstTie, latest }) await allOld.Capture(value);
         Check(await allOld.ClearOlderThan(DateTimeOffset.UtcNow.AddDays(-7)) == 2 && (await allOld.Query(new())).Single().Id == latest.Id, "Age cleanup preserves newest entry even when every copy is old, including timestamp ties");
+    }
+    foreach (int days in new[] { 1, 7, 30, 60 })
+    {
+        using var automatic = new HistoryStore(Path.Combine(directory, $"automatic-{days}.db"));
+        var oldCopy = ClipboardItem.FromText("eligible old") with { Created = DateTimeOffset.UtcNow.AddDays(-days).AddMinutes(-1) };
+        var pin = ClipboardItem.FromText("old pinned") with { Created = oldCopy.Created, Pinned = true };
+        var draft = ClipboardItem.FromText("old draft") with { Created = oldCopy.Created };
+        var latest = ClipboardItem.FromText("newest remains") with { Created = oldCopy.Created.AddSeconds(1) };
+        foreach (var item in new[] { oldCopy, pin, draft, latest }) await automatic.Capture(item);
+        await automatic.Cleanup(defaults with { RetentionDays = days }, [draft.Id]);
+        Check((await automatic.Query(new())).Count == 4, $"Legacy {days}-day retention does not silently enable automatic deletion");
+        await automatic.Cleanup(defaults with { AutoDeleteEnabled = true, AutoDeleteDays = days }, [draft.Id]);
+        Check((await automatic.Query(new())).Select(row => row.Id).ToHashSet().SetEquals(new[] { pin.Id, draft.Id, latest.Id }),
+            $"{days}-day automatic deletion protects pins, drafts, and newest even when all entries are old");
+        var retained = ClipboardItem.FromText("off keeps this old copy") with { Created = oldCopy.Created.AddDays(-1) }; await automatic.Capture(retained);
+        await automatic.Cleanup(defaults with { AutoDeleteEnabled = false, AutoDeleteDays = days });
+        Check((await automatic.Get(retained.Id)).Text == retained.Text, $"Disabling {days}-day deletion preserves eligible history");
     }
 
     using var paged = new HistoryStore(Path.Combine(directory, "paged.db"));

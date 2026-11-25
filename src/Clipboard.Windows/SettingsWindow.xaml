@@ -10,16 +10,25 @@
   <TabControl x:Name="SettingsTabs" Grid.Row="1" Background="Transparent" Foreground="{DynamicResource Ink}" TabStripPlacement="Left">
    <TabItem Header="General"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="14">
     <TextBlock Text="Open Clipboard" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    <CheckBox x:Name="UseWindowsV" Content="Use Windows+V" Checked="OnWindowsVChanged" Unchecked="OnWindowsVChanged" Margin="0,0,0,8"/>
     <TextBox x:Name="ShortcutInput" IsReadOnly="True" PreviewKeyDown="OnShortcutKeyDown" AutomationProperties.Name="Open Clipboard shortcut"/>
-    <TextBlock Text="Click and press Ctrl or Alt with a letter, number, or function key. Windows+V stays available to Windows." TextWrapping="Wrap" Opacity="0.7" Margin="0,8,0,20"/>
-    <TextBlock Text="Opens beside your mouse, on its monitor. The popup stays inside the working area, clear of the taskbar." TextWrapping="Wrap" Margin="0,0,0,18"/>
+    <TextBlock Text="Applies immediately, including when you Cancel. Disables your custom shortcut while on; turn off to restore it. Other settings require Save." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,16"/>
+    <CheckBox x:Name="PinnedShortcutEnabled" Content="Enable shortcut for pinned entries" Checked="OnShortcutOptionsChanged" Unchecked="OnShortcutOptionsChanged" Margin="0,0,0,8"/>
+    <TextBox x:Name="PinnedShortcutInput" IsReadOnly="True" PreviewKeyDown="OnShortcutKeyDown" AutomationProperties.Name="Open pinned entries shortcut"/>
+    <TextBlock Text="Click a shortcut and press Ctrl or Alt with a letter, number, or function key." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,20"/>
+    <TextBlock Text="Opens with the first history row under your mouse where space allows, on its monitor. The popup stays inside the working area, clear of the taskbar." TextWrapping="Wrap" Margin="0,0,0,18"/>
     <CheckBox x:Name="Animation" Content="Use a short opening animation" Margin="0,0,0,12"/>
     <CheckBox x:Name="LaunchAtLogin" Content="Launch at login" Margin="0,0,0,18"/>
     <TextBlock Text="Appearance" Margin="0,0,0,8"/>
     <ComboBox x:Name="Appearance" SelectedIndex="0"><ComboBoxItem Content="System"/><ComboBoxItem Content="Light"/><ComboBoxItem Content="Dark"/></ComboBox>
    </StackPanel></ScrollViewer></TabItem>
    <TabItem x:Name="HistoryTab" Header="History"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8,0,12,12">
-    <Border CornerRadius="8" Background="{DynamicResource CardSurface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="16" Margin="0,0,0,20"><StackPanel><TextBlock Text="Your history stays." FontSize="18" FontWeight="SemiBold"/><TextBlock Text="Everything is saved on this PC until you delete it. No automatic expiry. No item limit." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,0"/></StackPanel></Border>
+    <TextBlock Text="Default date range" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    <ComboBox x:Name="DefaultDateFilter" SelectedIndex="0" AutomationProperties.Name="Default date range"><ComboBoxItem Content="Today"/><ComboBoxItem Content="Yesterday"/><ComboBoxItem Content="Last 7 days"/><ComboBoxItem Content="All history"/></ComboBox>
+    <TextBlock Text="Applied each time you open Clipboard. The pinned shortcut shows pins from all dates." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,20"/>
+    <CheckBox x:Name="AutoDeleteEnabled" Content="Automatically delete older copies" Checked="OnAutoDeleteChanged" Unchecked="OnAutoDeleteChanged" Margin="0,0,0,8"/>
+    <ComboBox x:Name="AutoDeleteDays" SelectedIndex="2" IsEnabled="False" AutomationProperties.Name="Automatically delete copies older than"><ComboBoxItem Content="After 1 day"/><ComboBoxItem Content="After 7 days"/><ComboBoxItem Content="After 30 days"/><ComboBoxItem Content="After 60 days"/></ComboBox>
+    <TextBlock Text="Off by default. When enabled and saved, older unpinned copies are permanently deleted now and daily while Clipboard runs. Pinned entries, unsaved drafts, and the newest copy are kept." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,20"/>
     <TextBlock Text="Clear history" FontSize="18" FontWeight="SemiBold"/>
     <TextBlock Text="Choose older copies to remove. Recent copies stay right where they are." TextWrapping="Wrap" Foreground="{DynamicResource SecondaryInk}" Margin="0,8,0,12"/>
     <ComboBox x:Name="CleanupAge" SelectedIndex="1" AutomationProperties.Name="History to clear"><ComboBoxItem Content="Older than 7 days"/><ComboBoxItem Content="Older than 30 days"/><ComboBoxItem Content="Older than 90 days"/><ComboBoxItem Content="All unpinned history"/><ComboBoxItem Content="Everything, including pinned entries"/></ComboBox>
@@ -45,6 +54,12 @@
     <Separator Margin="0,24,0,16"/><TextBlock Text="Settings" FontWeight="SemiBold" Margin="0,0,0,12"/>
     <WrapPanel><Button Content="Export settings…" Click="OnExportSettings"/><Button Content="Import settings…" Click="OnImportSettings" Margin="8,0,0,0"/></WrapPanel>
    </StackPanel></ScrollViewer></TabItem>
+   <TabItem Header="Problems" GotFocus="OnProblemsFocus"><Grid Margin="14">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <TextBlock Text="Local problem log: timestamps, error details, and stack traces. Keeps the latest two log files (about 4 MB total). Clipboard contents are not recorded. Logs begin with this version." TextWrapping="Wrap" Margin="0,0,0,12"/>
+    <Button Grid.Row="1" Content="Refresh log" Click="OnRefreshProblems" HorizontalAlignment="Left" Margin="0,0,0,10"/>
+    <TextBox x:Name="ProblemsText" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" AutomationProperties.Name="Full local problem log"/>
+   </Grid></TabItem>
    <TabItem Header="About"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="14">
     <TextBlock x:Name="VersionLabel" FontWeight="SemiBold" Margin="0,0,0,16"/>
     <CheckBox x:Name="UpdateChecks" Content="Check for updates daily" Margin="0,0,0,12"/>

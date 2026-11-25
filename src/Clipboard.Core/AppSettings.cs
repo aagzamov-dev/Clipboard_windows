@@ -12,6 +12,7 @@ public enum ShortcutModifiers : uint
 public sealed record Shortcut(ShortcutModifiers Modifiers, uint Key)
 {
     public static Shortcut Default { get; } = new(ShortcutModifiers.Control | ShortcutModifiers.Alt, 0x56);
+    public static Shortcut DefaultPinned { get; } = new(ShortcutModifiers.Control | ShortcutModifiers.Alt | ShortcutModifiers.Shift, 0x56);
 
     public void Validate()
     {
@@ -37,10 +38,16 @@ public sealed record AppSettings
 {
     public int Version { get; init; } = 1;
     public Shortcut Shortcut { get; init; } = Shortcut.Default;
+    public bool UseWindowsV { get; init; }
+    public bool PinnedShortcutEnabled { get; init; }
+    public Shortcut PinnedShortcut { get; init; } = Shortcut.DefaultPinned;
     public bool ActiveDisplay { get; init; } = false;
     public bool OnboardingComplete { get; init; }
     public bool StartMonitoring { get; init; } = true;
-    // Retained for compatibility with existing settings imports; active history never expires.
+    public int DefaultDateFilter { get; init; }
+    public bool AutoDeleteEnabled { get; init; }
+    public int AutoDeleteDays { get; init; } = 30;
+    // Legacy imports do not enable automatic deletion.
     public int? RetentionDays { get; init; }
     public int? MaximumCount { get; init; }
     public bool WeeklyCleanup { get; init; }
@@ -58,7 +65,12 @@ public sealed record AppSettings
         if (Version != 1) throw new InvalidDataException("Unsupported settings version. The existing settings file was preserved.");
         if (Shortcut is null) throw new InvalidDataException("Missing shortcut settings.");
         Shortcut.Validate();
-        if (RetentionDays is < 1 or > 36500 || MaximumCount is < 1 or > 1_000_000 ||
+        if (PinnedShortcut is null) throw new InvalidDataException("Missing pinned shortcut settings.");
+        PinnedShortcut.Validate();
+        if (!UseWindowsV && PinnedShortcutEnabled && Shortcut == PinnedShortcut)
+            throw new InvalidDataException("Choose different shortcuts for Clipboard and pinned entries.");
+        if (DefaultDateFilter is < 0 or > 3 || AutoDeleteDays is not (1 or 7 or 30 or 60) ||
+            RetentionDays is < 1 or > 36500 || MaximumCount is < 1 or > 1_000_000 ||
             Appearance is not ("System" or "Light" or "Dark") || ExcludedApps is null || ExcludedApps.Length > 100 ||
             ExcludedApps.Any(s => string.IsNullOrWhiteSpace(s) || s.Length > 512) ||
             MergeSeparator is null || System.Text.Encoding.UTF8.GetByteCount(MergeSeparator) > 256)

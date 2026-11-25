@@ -44,10 +44,14 @@ public partial class App : Application
     internal PasteCoordinator Paste { get; private set; } = null!;
     internal bool Recording => Settings.OnboardingComplete && Settings.StartMonitoring && !sessionLocked && !manualPause && pauseUntil <= DateTimeOffset.UtcNow;
     internal string LastStatus { get; private set; } = "";
+    internal ProblemLog Problems { get; private set; } = new(Path.Combine(DataDirectory, "problems.log"));
     internal bool DarkTheme { get; private set; }
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        DispatcherUnhandledException += (_, args) => Problems.Write("Unhandled UI exception", args.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, args) => Problems.Write("Unhandled application exception", args.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, args) => Problems.Write("Unobserved background task exception", args.Exception);
         base.OnStartup(e);
         instance = new Mutex(true, @"Local\Clipboard.Windows", out ownsInstance);
         if (!ownsInstance)
@@ -57,24 +61,28 @@ public partial class App : Application
         string? warning = null;
         try { Settings = Store.Load(); }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
-        { settingsUsable = false; warning = $"Settings could not be loaded. Defaults are used for this session. The file is preserved until you explicitly save.\n\n{error.Message}"; }
+        { Problems.Write("Settings could not be loaded", error); settingsUsable = false; warning = $"Settings could not be loaded. Defaults are used for this session. The file is preserved until you explicitly save.\n\n{error.Message}"; }
         try
         {
             History = await Task.Run(() => new HistoryStore(Path.Combine(DataDirectory, "history.db")));
             lastCleanup = Settings.LastCleanup ?? default;
             Clipboard = new ClipboardService(() => Settings,
-                item => { if (!captures.Writer.TryWrite(item)) Report("Capture queue is full. This copy was skipped."); }, Report);
+                item =>
+                {
+                    if (!captures.Writer.TryWrite(item)) Report("Capture queue is full. This copy was skipped.");
+                    else Dispatcher.BeginInvoke(ClearCaptureNotice);
+                }, ReportProblem);
             Paste = new PasteCoordinator(Clipboard);
             foregroundTracker = new ForegroundTracker();
             captureWorker = ProcessCaptures();
             ApplyTheme();
             popup = new HistoryWindow(); MainWindow = popup;
             nint handle = new WindowInteropHelper(popup).EnsureHandle();
-            shortcut = new GlobalShortcut(handle, () => { if (settingsWindow?.IsActive != true) TogglePopup(); });
+            shortcut = new GlobalShortcut(handle, pinned => { if (settingsWindow?.IsActive != true) TogglePopupCore(false, pinned); });
             using (var icon = GetResourceStream(new Uri("pack://application:,,,/Clipboard;component/Assets/Clipboard.ico")).Stream) trayIcon = new System.Drawing.Icon(icon);
             BuildTray();
-            try { shortcut.Apply(Settings.Shortcut, () => { }); }
-            catch (Win32Exception error) { warning = string.Join("\n\n", warning, error.Message); }
+            try { shortcut.Apply(Settings, () => { }); }
+            catch (Win32Exception error) { Problems.Write("Shortcut registration failed", error); warning = string.Join("\n\n", warning, error.Message); }
             await ConfigureCapture();
             maintenance.Tick += async (_, _) => await Guard(Maintain); maintenance.Start();
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
@@ -85,6 +93,7 @@ public partial class App : Application
         }
         catch (Exception error)
         {
+            Problems.Write("Clipboard could not start", error);
             MessageBox.Show($"Clipboard could not start. Existing history and settings were preserved.\n\n{error.Message}", "Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
@@ -113,9 +122,10 @@ public partial class App : Application
         {
             try
             {
-                if (await History.Capture(item)) await (await Dispatcher.InvokeAsync(async () => { if (!quitting && popup is not null) await popup.Captured(); }));
+                bool saved = await History.Capture(item);
+                if (saved) await (await Dispatcher.InvokeAsync(async () => { if (!quitting && popup is not null) await popup.Captured(); }));
             }
-            catch (Exception error) { Report($"History could not save this item: {error.Message}"); }
+            catch (Exception error) { ReportProblem("History could not save this item", error); }
         }
     }
 
@@ -125,41 +135,49 @@ public partial class App : Application
         Paste?.Remember(ForegroundTracker.IsDestination(previous) ? previous : 0);
     }
     private void OpenFromTray() => TogglePopupCore(true);
-    private void TogglePopupCore(bool trayInvocation)
+    private void TogglePopupCore(bool trayInvocation, bool pinnedOnly = false)
     {
         if (popup is null || quitting) return;
-        if (popup.IsVisible) { Paste.Cancel(); popup.Dismiss(); return; }
+        if (popup.IsVisible)
+        {
+            Paste.Cancel();
+            if (popup.PinnedInvocation == pinnedOnly) { popup.Dismiss(); return; }
+            popup.SetInvocationMode(pinnedOnly); popup.Activate(); popup.AnimateOpen(); _ = Guard(popup.Open); return;
+        }
         // Keep target ownership separate from placement: the popup always opens at the mouse.
         Paste.Remember(foregroundTracker?.Destination(trayInvocation) ?? NativeMethods.GetForegroundWindow());
         try
         {
-            var size = layouts.Get(PopupPlacement.MonitorKey(), popup.PreviewVisible);
+            popup.SetInvocationMode(pinnedOnly);
+            var size = layouts.Get(PopupPlacement.MonitorKey(), false);
+            popup.PrepareForOpen(size);
             PositionPopup(size.Width, size.Height);
             popup.Show(); popup.Activate(); popup.AnimateOpen(); _ = Guard(popup.Open);
         }
-        catch (Exception error) { Report(error.Message); }
+        catch (Exception error) { ReportProblem("Operation failed", error); }
     }
 
     internal PopupSize? ResizePopup()
     {
         if (popup is null) return null;
-        var size = layouts.Get(PopupPlacement.MonitorKey(new WindowInteropHelper(popup).Handle), popup.PreviewVisible);
+        var size = layouts.Get(PopupPlacement.MonitorKey(new WindowInteropHelper(popup).Handle), false);
         return PositionPopup(size.Width, size.Height, preservePosition: true);
     }
 
     private PopupSize? PositionPopup(double width, double height, bool preservePosition = false)
     {
         if (popup is null) return null;
+        double listWidth = width;
         var requested = popup.SizeForMode(new PopupSize(width, height));
         width = requested.Width; height = requested.Height;
-        double minWidth = 340, minHeight = popup.PreviewVisible ? 440 : 380;
+        const double minWidth = 340, minHeight = 380;
         width = Math.Max(width, minWidth); height = Math.Max(height, minHeight);
         PopupSize? placed = null;
         popup.MinWidth = popup.MinHeight = 0;
         try
         {
             nint handle = new WindowInteropHelper(popup).Handle;
-            placed = preservePosition ? PopupPlacement.Resize(handle, width, height) : PopupPlacement.Position(handle, width, height);
+            placed = preservePosition ? PopupPlacement.Resize(handle, width, height) : PopupPlacement.Position(handle, width, height, popup.FirstRowY, Math.Max(minWidth, listWidth) / 2);
             constrainedPopupSize = Math.Abs(placed.Width - width) > 1 || Math.Abs(placed.Height - height) > 1 ? placed : null;
         }
         finally
@@ -172,10 +190,10 @@ public partial class App : Application
 
     internal void RememberPopupSize()
     {
-        if (popup is null || popup.ActualWidth <= 1 || popup.ActualHeight <= 1) return;
+        if (popup is null || popup.PreviewVisible || popup.ActualWidth <= 1 || popup.ActualHeight <= 1) return;
         string key = PopupPlacement.MonitorKey(new WindowInteropHelper(popup).Handle);
         var size = new PopupSize(popup.ActualWidth, popup.ActualHeight);
-        Task nextSave = Guard(() => layouts.Remember(key, popup.PreviewVisible, size, constrainedPopupSize));
+        Task nextSave = Guard(() => layouts.Remember(key, false, size, constrainedPopupSize));
         // A skipped constrained-size save must not hide an earlier write from shutdown.
         if (!nextSave.IsCompleted) layoutSave = nextSave;
     }
@@ -189,12 +207,23 @@ public partial class App : Application
         if (history) settingsWindow.ShowHistory();
     }
 
+    internal void ApplyWindowsVOption(bool enabled)
+    {
+        if (!settingsUsable) throw new InvalidOperationException("Review and Save your settings before changing Windows+V. The existing settings file has been preserved.");
+        if (shortcut is null) throw new InvalidOperationException("Shortcut service is unavailable.");
+        if (Settings.UseWindowsV == enabled) return;
+        var next = Settings with { UseWindowsV = enabled };
+        shortcut.Apply(next, () => Store.Save(next));
+        Settings = next;
+        popup?.UpdateStatus();
+    }
+
     internal async Task SaveSettings(AppSettings next)
     {
         next.Validate(); if (shortcut is null) throw new InvalidOperationException("Shortcut service is unavailable.");
         bool loginChanged = next.StartAtLogin != Settings.StartAtLogin;
         if (loginChanged) StartupRegistration.Set(next.StartAtLogin);
-        try { shortcut.Apply(next.Shortcut, () => Store.Save(next)); }
+        try { shortcut.Apply(next, () => Store.Save(next)); }
         catch { if (loginChanged) StartupRegistration.Set(Settings.StartAtLogin); throw; }
         Settings = next; settingsUsable = true;
         ApplyTheme(); await ConfigureCapture(); popup?.UpdateStatus(); lastCleanup = default; await Maintain();
@@ -237,26 +266,57 @@ public partial class App : Application
         if (pauseUntil != default && pauseUntil <= DateTimeOffset.UtcNow) { pauseUntil = default; await ConfigureCapture(); }
         if (Settings.OnboardingComplete && Settings.CheckForUpdates && UpdateService.Configured && DateTimeOffset.UtcNow - lastUpdate > TimeSpan.FromDays(1))
         { lastUpdate = DateTimeOffset.UtcNow; _ = CheckUpdates(false); }
-        if (settingsUsable && DateTimeOffset.UtcNow - lastCleanup >= TimeSpan.FromDays(Settings.WeeklyCleanup ? 7 : 1))
+        double cleanupDays = Settings.AutoDeleteEnabled ? 1 : Settings.WeeklyCleanup ? 7 : 1;
+        if (settingsUsable && DateTimeOffset.UtcNow - lastCleanup >= TimeSpan.FromDays(cleanupDays))
         {
             lastCleanup = DateTimeOffset.UtcNow;
             try
             {
                 await History.Cleanup(Settings, popup?.DraftIds);
+                if (Settings.AutoDeleteEnabled && popup is not null) await popup.HistoryChanged();
                 var next = Settings with { LastCleanup = lastCleanup }; Store.Save(next); Settings = next;
             }
             catch (Exception error)
             {
-                lastCleanup = DateTimeOffset.UtcNow.AddDays(-(Settings.WeeklyCleanup ? 7 : 1)).AddMinutes(5);
-                Report($"History cleanup: {error.Message}");
+                lastCleanup = DateTimeOffset.UtcNow.AddDays(-cleanupDays).AddMinutes(5);
+                ReportProblem("History cleanup failed", error);
             }
         }
+    }
+
+    private string? captureNotice;
+    internal void ReportProblem(string context, Exception error) => ReportProblem(context, error, notifyIfHidden: false);
+
+    internal void ReportProblem(string context, Exception error, bool notifyIfHidden)
+    {
+        Problems.Write(error is ClipboardWriteException write ? $"{context} | {write.Reason}" : context, error);
+        if (context == "PNG decoding failed; image recovered using bitmap format" || Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(() => ShowProblem(context, error.Message, notifyIfHidden)); return; }
+        ShowProblem(context, error.Message, notifyIfHidden);
+    }
+
+    private void ShowProblem(string context, string detail, bool notifyIfHidden)
+    {
+        string message = $"{context}: {detail}";
+        if (context.StartsWith("Clipboard", StringComparison.Ordinal) || context == "Skipped clipboard item") captureNotice = message;
+        LastStatus = message; popup?.ShowNotice(message);
+        if (notifyIfHidden && popup?.IsVisible != true && !quitting)
+            tray?.ShowBalloonTip(3500, "Clipboard", message, Forms.ToolTipIcon.Info);
+    }
+
+    private void ClearCaptureNotice()
+    {
+        if (captureNotice is null) return;
+        if (LastStatus == captureNotice) { LastStatus = ""; popup?.ClearNotice(captureNotice); }
+        captureNotice = null;
     }
 
     internal void Report(string message)
     {
         if (Dispatcher.HasShutdownStarted) return;
         if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(() => Report(message)); return; }
+        if (message.StartsWith("Ctrl+V sent once.", StringComparison.Ordinal)) return;
+        Problems.Write(message);
         LastStatus = message; popup?.ShowNotice(message);
         if (popup?.IsVisible != true && !quitting && !string.IsNullOrEmpty(message) && !message.StartsWith("Ctrl+V sent", StringComparison.Ordinal))
             tray?.ShowBalloonTip(3500, "Clipboard", message, Forms.ToolTipIcon.Info);
@@ -272,7 +332,7 @@ public partial class App : Application
 
     internal async Task Guard(Func<Task> work)
     {
-        try { await work(); } catch (Exception error) { Report(error.Message); }
+        try { await work(); } catch (Exception error) { ReportProblem("Operation failed", error); }
     }
 
     internal Task<bool> ResolveDrafts(bool all) => popup?.ResolveClear(all) ?? Task.FromResult(true);
@@ -294,7 +354,7 @@ public partial class App : Application
             }
             return result.Message;
         }
-        catch (Exception error) { return $"Update check failed: {error.Message}"; }
+        catch (Exception error) { Problems.Write("Update check failed", error); return $"Update check failed: {error.Message}"; }
         finally { updateBusy = false; }
     }
 

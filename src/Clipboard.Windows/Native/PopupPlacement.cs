@@ -19,16 +19,18 @@ internal static class PopupPlacement
         return new PopupSize(bounds.Width / scale, bounds.Height / scale);
     }
 
-    internal static PopupSize Position(nint popup, double width, double height)
+    internal static PopupSize Position(nint popup, double width, double height, double firstRowY = 164, double? firstRowX = null)
     {
         if (!NativeMethods.GetCursorPos(out var pointer)) throw new InvalidOperationException("Cannot determine the pointer position.");
         nint monitor = NativeMethods.MonitorFromPoint(pointer, 2);
         var info = new NativeMethods.MonitorInfo { Size = Marshal.SizeOf<NativeMethods.MonitorInfo>(), Device = "" };
         if (!NativeMethods.GetMonitorInfo(monitor, ref info)) throw new InvalidOperationException("Cannot determine the pointer monitor’s working area.");
-        SetPosition(popup, info.Work.Left, info.Work.Top, 1, 1);
+        // Only cross-monitor opens need a preliminary move to establish the target DPI.
+        if (NativeMethods.MonitorFromWindow(popup, 2) != monitor)
+            SetPosition(popup, info.Work.Left, info.Work.Top, 1, 1);
         double scale = Math.Max(96, NativeMethods.GetDpiForWindow(popup)) / 96.0;
         var bounds = PopupGeometry.Place(new(info.Work.Left, info.Work.Top, info.Work.Right - info.Work.Left, info.Work.Bottom - info.Work.Top),
-            pointer.X, pointer.Y, scale, width, height);
+            pointer.X, pointer.Y, scale, width, height, firstRowY, firstRowX);
         SetPosition(popup, bounds.Left, bounds.Top, bounds.Width, bounds.Height);
         return new PopupSize(bounds.Width / scale, bounds.Height / scale);
     }

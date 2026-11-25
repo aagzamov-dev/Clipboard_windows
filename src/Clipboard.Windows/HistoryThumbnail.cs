@@ -48,8 +48,9 @@ public static class HistoryThumbnail
             if (!cancellation.IsCancellationRequested && ReferenceEquals(image.GetValue(WorkProperty), work)) image.Source = bitmap;
         }
         catch (OperationCanceledException) { }
-        catch (Exception)
+        catch (Exception error)
         {
+            if (!cancellation.IsCancellationRequested) app.Problems.Write("History thumbnail unavailable", error);
             if (!cancellation.IsCancellationRequested && ReferenceEquals(image.GetValue(WorkProperty), work)) image.ToolTip = "Image preview unavailable. The file may have moved or its format may be unsupported.";
         }
     }

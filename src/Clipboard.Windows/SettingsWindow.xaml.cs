@@ -17,25 +17,44 @@ public partial class SettingsWindow : Window
 {
     private readonly App app;
     private Shortcut draftShortcut;
+    private Shortcut draftPinnedShortcut = Shortcut.DefaultPinned;
+    private bool populating = true;
     internal bool IsBusy { get; private set; }
 
     internal SettingsWindow(App app)
     {
         InitializeComponent(); this.app = app; draftShortcut = app.Settings.Shortcut; Populate(app.Settings);
         Native.WindowBackdrop.Attach(this);
+        ProblemsText.Text = app.Problems.Read();
         VersionLabel.Text = $"Clipboard {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3)} · Windows 11";
         UpdateStatus.Text = UpdateService.Configured ? "Updates use the configured Windows release repository." : "A Windows release repository has not been configured for this build.";
     }
 
+    private void OnRefreshProblems(object sender, RoutedEventArgs e) => ProblemsText.Text = app.Problems.Read();
+    private void OnProblemsFocus(object sender, RoutedEventArgs e) { if (e.OriginalSource == sender) ProblemsText.Text = app.Problems.Read(); }
+
     private void Populate(AppSettings value)
     {
-        draftShortcut = value.Shortcut; ShortcutInput.Text = draftShortcut.ToString();
-        Animation.IsChecked = value.OpenAnimation; LaunchAtLogin.IsChecked = value.StartAtLogin;
-        Appearance.SelectedIndex = value.Appearance == "Dark" ? 2 : value.Appearance == "Light" ? 1 : 0;
-        StartMonitoring.IsChecked = value.StartMonitoring;
-        PinnedFirst.IsChecked = value.PinnedFirst;
-        Separator.Text = value.MergeSeparator; ExcludedApps.Text = string.Join(Environment.NewLine, value.ExcludedApps);
-        UpdateChecks.IsChecked = value.CheckForUpdates;
+        populating = true;
+        try
+        {
+            draftShortcut = value.Shortcut; ShortcutInput.Text = draftShortcut.ToString();
+            draftPinnedShortcut = value.PinnedShortcut;
+            UseWindowsV.IsChecked = value.UseWindowsV;
+            PinnedShortcutEnabled.IsChecked = value.PinnedShortcutEnabled;
+            UpdateShortcutInputs();
+            Animation.IsChecked = value.OpenAnimation; LaunchAtLogin.IsChecked = value.StartAtLogin;
+            Appearance.SelectedIndex = value.Appearance == "Dark" ? 2 : value.Appearance == "Light" ? 1 : 0;
+            StartMonitoring.IsChecked = value.StartMonitoring;
+            DefaultDateFilter.SelectedIndex = value.DefaultDateFilter;
+            AutoDeleteEnabled.IsChecked = value.AutoDeleteEnabled;
+            AutoDeleteDays.SelectedIndex = Array.IndexOf(new[] { 1, 7, 30, 60 }, value.AutoDeleteDays);
+            AutoDeleteDays.IsEnabled = value.AutoDeleteEnabled;
+            PinnedFirst.IsChecked = value.PinnedFirst;
+            Separator.Text = value.MergeSeparator; ExcludedApps.Text = string.Join(Environment.NewLine, value.ExcludedApps);
+            UpdateChecks.IsChecked = value.CheckForUpdates;
+        }
+        finally { populating = false; }
     }
 
     private void OnShortcutKeyDown(object sender, KeyEventArgs e)
@@ -47,11 +66,66 @@ public partial class SettingsWindow : Window
         var candidate = new Shortcut((mods.HasFlag(ModifierKeys.Control) ? ShortcutModifiers.Control : 0) |
             (mods.HasFlag(ModifierKeys.Alt) ? ShortcutModifiers.Alt : 0) | (mods.HasFlag(ModifierKeys.Shift) ? ShortcutModifiers.Shift : 0) |
             (mods.HasFlag(ModifierKeys.Windows) ? ShortcutModifiers.Windows : 0), (uint)KeyInterop.VirtualKeyFromKey(key));
-        try { candidate.Validate(); draftShortcut = candidate; ShortcutInput.Text = candidate.ToString(); Status.Text = "Save to apply. A conflict preserves the current shortcut."; }
-        catch (InvalidDataException error) { Status.Text = error.Message; }
+        try
+        {
+            candidate.Validate();
+            if (sender == PinnedShortcutInput) draftPinnedShortcut = candidate;
+            else draftShortcut = candidate;
+            UpdateShortcutInputs();
+            Status.Text = "Save to apply. A conflict preserves the current shortcuts.";
+        }
+        catch (InvalidDataException error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
+    }
+
+    private void OnWindowsVChanged(object sender, RoutedEventArgs e)
+    {
+        if (populating) { UpdateShortcutInputs(); return; }
+        if (IsBusy)
+        {
+            RestoreWindowsVOption();
+            Status.Text = "Wait for the current operation before changing Windows+V.";
+            return;
+        }
+        try
+        {
+            app.ApplyWindowsVOption(UseWindowsV.IsChecked == true);
+            Status.Text = UseWindowsV.IsChecked == true
+                ? "Windows+V enabled. Your custom main shortcut is disabled. Other changes still require Save."
+                : "Windows+V disabled. Your custom main shortcut is restored. Other changes still require Save.";
+        }
+        catch (Exception error)
+        {
+            RestoreWindowsVOption();
+            app.Problems.Write("Windows+V setting could not be applied", error);
+            Status.Text = error.Message;
+        }
+        UpdateShortcutInputs();
+    }
+
+    private void RestoreWindowsVOption()
+    {
+        populating = true;
+        try { UseWindowsV.IsChecked = app.Settings.UseWindowsV; }
+        finally { populating = false; }
+        UpdateShortcutInputs();
+    }
+
+    private void OnShortcutOptionsChanged(object sender, RoutedEventArgs e) => UpdateShortcutInputs();
+    private void UpdateShortcutInputs()
+    {
+        // Checked events can run before the remaining XAML controls are initialized.
+        if (ShortcutInput is null || PinnedShortcutInput is null || PinnedShortcutEnabled is null) return;
+        ShortcutInput.IsEnabled = UseWindowsV.IsChecked != true;
+        ShortcutInput.Text = UseWindowsV.IsChecked == true ? "Windows+V" : draftShortcut.ToString();
+        PinnedShortcutInput.IsEnabled = PinnedShortcutEnabled.IsChecked == true;
+        PinnedShortcutInput.Text = draftPinnedShortcut.ToString();
     }
 
     private void OnReset(object sender, RoutedEventArgs e) { Populate(new()); Status.Text = "Save to apply defaults. Your clipboard history is kept."; }
+    private void OnAutoDeleteChanged(object sender, RoutedEventArgs e)
+    {
+        if (AutoDeleteDays is not null) AutoDeleteDays.IsEnabled = AutoDeleteEnabled.IsChecked == true;
+    }
     private async void OnSave(object sender, RoutedEventArgs e)
     {
         if (IsBusy) return;
@@ -61,11 +135,17 @@ public partial class SettingsWindow : Window
             var next = app.Settings with
             {
                 Shortcut = draftShortcut,
+                UseWindowsV = UseWindowsV.IsChecked == true,
+                PinnedShortcutEnabled = PinnedShortcutEnabled.IsChecked == true,
+                PinnedShortcut = draftPinnedShortcut,
                 ActiveDisplay = false,
                 OpenAnimation = Animation.IsChecked == true,
                 StartAtLogin = LaunchAtLogin.IsChecked == true,
                 Appearance = ((ComboBoxItem)Appearance.SelectedItem).Content.ToString()!,
                 StartMonitoring = StartMonitoring.IsChecked == true,
+                DefaultDateFilter = DefaultDateFilter.SelectedIndex,
+                AutoDeleteEnabled = AutoDeleteEnabled.IsChecked == true,
+                AutoDeleteDays = new[] { 1, 7, 30, 60 }[AutoDeleteDays.SelectedIndex],
                 RetentionDays = null,
                 MaximumCount = null,
                 PinnedFirst = PinnedFirst.IsChecked == true,
@@ -75,7 +155,7 @@ public partial class SettingsWindow : Window
             };
             await app.SaveSettings(next); IsBusy = false; Close();
         }
-        catch (Exception error) { Status.Text = error.Message; }
+        catch (Exception error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
         finally { IsBusy = false; SaveButton.IsEnabled = true; }
     }
     private async Task Work(Func<Task> action)
@@ -83,8 +163,8 @@ public partial class SettingsWindow : Window
         if (IsBusy) return;
         IsBusy = true; ExportButton.IsEnabled = ImportButton.IsEnabled = SaveButton.IsEnabled = ClearHistoryButton.IsEnabled = false; Status.Text = "Working…";
         try { await action(); }
-        catch (System.Security.Cryptography.CryptographicException) { Status.Text = "The backup password is wrong or the encrypted backup is damaged. Nothing was imported."; }
-        catch (Exception error) { Status.Text = error.Message; }
+        catch (System.Security.Cryptography.CryptographicException error) { app.Problems.Write("Backup could not be decrypted", error); Status.Text = "The backup password is wrong or the encrypted backup is damaged. Nothing was imported."; }
+        catch (Exception error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
         finally { IsBusy = false; ExportButton.IsEnabled = ImportButton.IsEnabled = SaveButton.IsEnabled = ClearHistoryButton.IsEnabled = true; }
     }
     private async void OnExport(object sender, RoutedEventArgs e)
@@ -107,14 +187,14 @@ public partial class SettingsWindow : Window
     {
         if (IsBusy) return;
         var dialog = new SaveFileDialog { Filter = "Settings JSON|*.json", FileName = "Clipboard-settings.json" }; if (dialog.ShowDialog(this) != true) return;
-        try { new SettingsStore(dialog.FileName).Save(app.Settings); Status.Text = "Settings exported."; } catch (Exception error) { Status.Text = error.Message; }
+        try { new SettingsStore(dialog.FileName).Save(app.Settings); Status.Text = "Settings exported."; } catch (Exception error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
     }
     private void OnImportSettings(object sender, RoutedEventArgs e)
     {
         if (IsBusy) return;
         var dialog = new OpenFileDialog { Filter = "Settings JSON|*.json" }; if (dialog.ShowDialog(this) != true) return;
         try { Populate(new SettingsStore(dialog.FileName).Load() with { StartAtLogin = app.Settings.StartAtLogin }); Status.Text = "Review imported settings, then Save to apply. Login and history consent are unchanged."; }
-        catch (Exception error) { Status.Text = error.Message; }
+        catch (Exception error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
     }
     internal void ShowHistory() { SettingsTabs.SelectedItem = HistoryTab; CleanupAge.Focus(); }
     private async void OnClearHistory(object sender, RoutedEventArgs e)
@@ -138,7 +218,7 @@ public partial class SettingsWindow : Window
     }
     private void OnOpenData(object sender, RoutedEventArgs e)
     {
-        try { Process.Start(new ProcessStartInfo(App.DataDirectory) { UseShellExecute = true }); } catch (Exception error) { Status.Text = error.Message; }
+        try { Process.Start(new ProcessStartInfo(App.DataDirectory) { UseShellExecute = true }); } catch (Exception error) { app.Problems.Write("Settings operation failed", error); Status.Text = error.Message; }
     }
     private async void OnCheckUpdates(object sender, RoutedEventArgs e) => await Work(async () => { UpdateStatus.Text = await app.CheckUpdates(true); Status.Text = "Update check finished."; });
     private void OnPasteStatus(object sender, RoutedEventArgs e) => PasteStatus.Text = app.Paste.LastStatus;

@@ -6,6 +6,8 @@ public sealed record PopupSize(double Width, double Height);
 
 public sealed class WindowLayouts
 {
+    public static PopupSize DefaultListSize { get; } = new(380, 420);
+
     private readonly string path;
     private readonly Dictionary<string, PopupSize> sizes;
     private readonly SemaphoreSlim gate = new(1, 1);
@@ -27,7 +29,8 @@ public sealed class WindowLayouts
 
     public PopupSize Get(string monitor, bool preview)
     {
-        lock (sizes) return sizes.GetValueOrDefault(monitor + (preview ? ":preview" : ":list"), new(preview ? 840 : 440, 520));
+        lock (sizes) return sizes.GetValueOrDefault(monitor + (preview ? ":preview" : ":list"),
+            preview ? new(840, 520) : DefaultListSize);
     }
 
     public Task Remember(string monitor, bool preview, PopupSize size, PopupSize? automaticallyConstrainedSize = null)

@@ -174,7 +174,19 @@ public sealed class HistoryStore : IDisposable
             DELETE FROM entries WHERE deleted_at < $grace {protect}
             """;
         command.Parameters.AddWithValue("$grace", DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds());
-        command.ExecuteNonQuery(); transaction.Commit(); return true;
+        command.ExecuteNonQuery();
+        if (settings.AutoDeleteEnabled)
+        {
+            settings.Validate();
+            command.CommandText = $"""
+                DELETE FROM entries WHERE pinned=0 AND deleted IS NULL AND created < $cutoff
+                    AND rowid NOT IN (SELECT rowid FROM entries WHERE deleted IS NULL ORDER BY created DESC,rowid DESC LIMIT 1)
+                    {protect}
+                """;
+            command.Parameters.AddWithValue("$cutoff", DateTimeOffset.UtcNow.AddDays(-settings.AutoDeleteDays).ToUnixTimeMilliseconds());
+            if (command.ExecuteNonQuery() > 0) lastHash = null;
+        }
+        transaction.Commit(); return true;
     });
 
     public Task<int> ClearOlderThan(DateTimeOffset cutoff, IReadOnlyCollection<Guid>? protectedIds = null) => Run(() =>

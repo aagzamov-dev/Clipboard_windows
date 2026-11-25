@@ -6,8 +6,11 @@ using Clipboard.Core;
 
 namespace Clipboard.Windows.Native;
 
-internal sealed class PasteCoordinator(ClipboardService clipboard)
+internal sealed class PasteCoordinator(Func<ClipboardItem, bool, CancellationToken, Task<uint>> write, Func<uint> clipboardSequence)
 {
+    internal PasteCoordinator(ClipboardService clipboard) : this(clipboard.Write, NativeMethods.GetClipboardSequenceNumber) { }
+
+    private const string ClipboardReplaced = "The clipboard changed after copying. Copy the item again before pasting.";
     internal nint Target { get; private set; }
     private uint targetProcess;
     private CancellationTokenSource? pending;
@@ -29,29 +32,35 @@ internal sealed class PasteCoordinator(ClipboardService clipboard)
         nint target = Target; uint pid = targetProcess;
         bool ValidTarget()
         {
+            if (target == 0 || pid == 0 || pid == Environment.ProcessId) return false;
             NativeMethods.GetWindowThreadProcessId(target, out uint currentPid);
-            return target != 0 && NativeMethods.IsWindow(target) && currentPid == pid && pid != Environment.ProcessId;
+            return currentPid == pid;
         }
         try
         {
-            if (!ValidTarget()) return LastStatus = "The destination app is no longer available. Use Copy, then paste manually.";
+            uint generation = await write(item, plain, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            string ManualPaste(string reason) => clipboardSequence() == generation
+                ? $"{reason} Item copied. Paste manually with Ctrl+V."
+                : ClipboardReplaced;
+
+            if (!ValidTarget()) return LastStatus = ManualPaste("The destination app is no longer available.");
+            if (clipboardSequence() != generation) return LastStatus = ClipboardReplaced;
             dismiss();
-            if (NativeMethods.GetForegroundWindow() != target && !NativeMethods.SetForegroundWindow(target))
-                return LastStatus = "Windows did not restore the destination. Use Copy, then Ctrl+V.";
+            if (NativeMethods.GetForegroundWindow() != target) NativeMethods.SetForegroundWindow(target);
             // Wait for both activation and released modifiers; never synthesize key-up for the user’s keys.
             for (int attempt = 0; attempt < 40; attempt++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (!ValidTarget()) return LastStatus = "Destination closed before paste.";
+                if (!ValidTarget()) return LastStatus = ManualPaste("The destination closed before paste.");
                 if (NativeMethods.GetForegroundWindow() == target && ModifiersReleased()) break;
                 await Task.Delay(15, cancellation);
             }
-            if (NativeMethods.GetForegroundWindow() != target || !ModifiersReleased())
-                return LastStatus = "Paste stopped because focus or modifier keys were not ready.";
-            uint generation = await clipboard.Write(item, plain, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            if (!ValidTarget() || NativeMethods.GetForegroundWindow() != target || !ModifiersReleased() || NativeMethods.GetClipboardSequenceNumber() != generation)
-                return LastStatus = "Clipboard or focus changed. Paste manually with Ctrl+V.";
+            if (!ValidTarget() || NativeMethods.GetForegroundWindow() != target)
+                return LastStatus = ManualPaste("Windows did not restore the destination.");
+            if (!ModifiersReleased()) return LastStatus = ManualPaste("Modifier keys were still held.");
+            if (clipboardSequence() != generation) return LastStatus = ClipboardReplaced;
             var inputs = new[] { Key(0x11, false), Key(0x56, false), Key(0x56, true), Key(0x11, true) };
             uint sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.Input>());
             if (sent > 0 && sent < inputs.Length)
@@ -61,7 +70,7 @@ internal sealed class PasteCoordinator(ClipboardService clipboard)
             }
             return LastStatus = sent == inputs.Length
                 ? "Ctrl+V sent once. The destination controls whether it accepts the paste."
-                : "Windows blocked automatic paste. Elevated apps may require manual Ctrl+V. Content was copied.";
+                : ManualPaste("Windows blocked automatic paste.");
         }
         catch (OperationCanceledException) { return LastStatus = "Paste cancelled."; }
         finally { busy = false; }
