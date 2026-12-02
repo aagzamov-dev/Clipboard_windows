@@ -50,6 +50,7 @@ jobs:
         with:
           name: Clipboard-${{ matrix.runtime }}
           if-no-files-found: error
+          include-hidden-files: true
           path: |
             .build/Clipboard-Windows-${{ matrix.runtime }}.zip
             .build/Clipboard-Windows-${{ matrix.runtime }}.zip.sha256
