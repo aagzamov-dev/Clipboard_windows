@@ -2,9 +2,19 @@
 
 A compact native clipboard manager in C# / .NET 10 and WPF. This is an independent Git repository; the macOS app remains in the sibling `../MacOS` repository.
 
+## Download
+
+- [Windows 11 x64 installer](https://github.com/aagzamov-dev/Clipboard_windows/releases/latest/download/Clipboard-Windows-x64-Setup.exe) for most Intel and AMD PCs
+- [Windows 11 ARM64 installer](https://github.com/aagzamov-dev/Clipboard_windows/releases/latest/download/Clipboard-Windows-arm64-Setup.exe) for Windows on Arm
+- [Release page](https://github.com/aagzamov-dev/Clipboard_windows/releases/latest) for ZIPs and SHA-256 checksums
+
+Run Setup, then open Clipboard from Start. Setup installs for your Windows account and includes the .NET runtime. The installer is unsigned, so Windows may show a publisher warning.
+
+Quit Clipboard from its tray menu before upgrading or uninstalling. To switch from an older installation made by `Install.ps1`, first run its installed `Uninstall.ps1`. If you used **Launch at login**, turn it off and save, then turn it back on and save to register the new copy. Setup-based installs can be upgraded by running a newer Setup or removed from **Settings → Apps → Installed apps**. History and preferences stay in `%LOCALAPPDATA%\Clipboard`.
+
 ## Use
 
-Run `Clipboard.exe` from a complete extracted Windows package. Choose **Start local history** to begin recording; existing clipboard contents are not captured. History stays on your PC in `%LOCALAPPDATA%\Clipboard`.
+Open Clipboard from Start or run `Clipboard.exe` from a complete extracted Windows ZIP. Choose **Start local history** to begin recording; existing clipboard contents are not captured. History stays on your PC in `%LOCALAPPDATA%\Clipboard`.
 
 Press **Ctrl+Alt+V** or click the tray icon to open beside the mouse, on the mouse’s monitor. The popup respects taskbars, negative monitor coordinates, and mixed DPI. Its list size is remembered per monitor. Opening uses a 65 ms fade when system animations are enabled; dismissal is immediate.
 
@@ -83,17 +93,17 @@ No third-party UI framework or web view is used. SQLite is the only application 
 dotnet run --project tests/Clipboard.Core.Tests -c Release
 ```
 
-Packages include their .NET runtime, native SQLite library, licenses, an installation manifest with per-file SHA-256 checksums, and Install/Uninstall scripts. Windows does not need a separately installed .NET runtime. Extract the whole ZIP; optionally run **Install.ps1** to install for the current user and create a Start shortcut. Quit the installed copy before replacing it. Install/uninstall preserve `%LOCALAPPDATA%\Clipboard`; previous binaries are retained for recovery. Packages are unsigned development builds; code signing is not configured.
+ZIPs include the .NET runtime, native SQLite library, licenses, an installation manifest with per-file SHA-256 checksums, and Install/Uninstall scripts. Extract the whole ZIP to run it directly. The optional **Install.ps1** installs for the current user and creates a Start shortcut. Quit the installed copy before replacing it. The scripts preserve `%LOCALAPPDATA%\Clipboard` and retain previous binaries for recovery.
 
-## Updates and verification
+## Releases and updates
 
-A Windows release repository is not configured, and nothing is published. To enable daily/manual GitHub release checks in a release build:
+Push a `vMAJOR.MINOR.PATCH` tag to publish a release. GitHub Actions uses the tag as the app and installer version, runs the Windows checks, and publishes both architectures with ZIPs and SHA-256 checksums. The **Release Windows packages** workflow also accepts a manual run to check installers without publishing. For a local ZIP with release checks enabled, use:
 
 ```powershell
 ./Scripts/publish.ps1 -Runtime win-x64 -UpdateRepository owner/Clipboard_windows
 ```
 
-Use a dedicated Windows repository with `vMAJOR.MINOR.PATCH` release tags. Update checks send only a standard request to GitHub’s latest-release endpoint. Available updates open the release page after confirmation; this implementation does **not** silently download or replace running binaries. Signed automatic installation needs a future release/signing setup. Mac Sparkle updates are not reused.
+GitHub release builds check the Windows repository’s latest-release endpoint. Available updates open the release page after confirmation so the user can download and run Setup. Mac Sparkle updates are independent.
 
 Compilation, core tests, package creation, and Windows runtime verification are distinct. See [VERIFICATION.md](VERIFICATION.md) for checks actually run and the remaining native Windows checklist.
 

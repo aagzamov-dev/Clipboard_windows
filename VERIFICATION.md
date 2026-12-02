@@ -27,7 +27,7 @@ The earlier baseline was developed and cross-compiled on an Apple Silicon Mac. E
 
 ## Windows 11 runtime checklist
 
-Run these on a disposable Windows test account before publishing a release:
+Use this checklist for interactive verification on a disposable Windows test account:
 
 1. First run requests local-history consent; starting/resuming does not capture the previous clipboard. Restart remembers consent and preferences. A second instance cannot duplicate capture/shortcuts.
 2. Copy empty/Unicode/large text, RTF, PNG/bitmap screenshots, multiple files, and directories from Notepad, browsers, Office, Explorer and remote-desktop applications. Test busy/delayed clipboard providers and size-limit notices. Excluded apps and supported confidential markers must not be captured.
@@ -41,4 +41,4 @@ Run these on a disposable Windows test account before publishing a release:
 
 ## Release prerequisites
 
-Windows runtime verification, a dedicated Windows release repository, and Windows code-signing configuration remain outside the validated development environment. The default builds do not contact an update server. Signed automatic installation is not implemented; packages are unsigned development builds with checksums.
+The GitHub release workflow builds both installer architectures and runs a silent x64 install, reinstall, and uninstall check on a disposable Windows runner. The linked [release workflow runs](https://github.com/aagzamov-dev/Clipboard_windows/actions/workflows/release.yml) record the results for each tag. Interactive Windows 11 checks and native ARM64 runtime checks are separate from release CI. Release installers are unsigned and include SHA-256 checksums. GitHub release builds can check for new versions and open the download page.
